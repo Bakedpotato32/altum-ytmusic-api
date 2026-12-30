@@ -1,0 +1,153 @@
+import { Innertube } from 'youtubei.js/cf-worker';
+
+const CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+  'Content-Type': 'application/json; charset=utf-8',
+};
+
+const memCache: Record<string, ArrayBuffer> = {};
+let ytPromise: Promise<Innertube> | null = null;
+
+function getClient(): Promise<Innertube> {
+  if (!ytPromise) {
+    ytPromise = Innertube.create({
+      generate_session_locally: true,
+      cache: {
+        cache_dir: 'yt-cache',
+        get: async (key: string) => memCache[key],
+        set: async (key: string, value: ArrayBuffer) => {
+          memCache[key] = value;
+        },
+        remove: async (key: string) => {
+          delete memCache[key];
+        },
+      },
+    }).catch((err) => {
+      ytPromise = null;
+      throw err;
+    });
+  }
+  return ytPromise;
+}
+
+function json(data: unknown, status = 200, maxAge = 0): Response {
+  const headers: Record<string, string> = { ...CORS_HEADERS };
+  if (maxAge > 0) {
+    headers['Cache-Control'] = `public, max-age=${maxAge}`;
+  }
+  return new Response(JSON.stringify(data), { status, headers });
+}
+
+function mapSong(item: any) {
+  const id = item?.id || item?.video_id || '';
+  const thumbs = item?.thumbnails || item?.thumbnail?.contents || [];
+  const bestThumb =
+    Array.isArray(thumbs) && thumbs.length > 0
+      ? thumbs[thumbs.length - 1]?.url || ''
+      : '';
+  const artist =
+    Array.isArray(item?.artists) && item.artists.length > 0
+      ? item.artists.map((a: any) => a?.name).filter(Boolean).join(', ')
+      : item?.author?.name || 'Unknown Artist';
+
+  return {
+    id,
+    title: item?.title?.text || item?.title || 'Unknown Title',
+    artist,
+    album: item?.album?.name || '',
+    duration: item?.duration?.seconds ?? 0,
+    thumbnail: bestThumb,
+    source: 'ytmusic',
+  };
+}
+
+export default {
+  async fetch(request: Request): Promise<Response> {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    try {
+      if (path === '/' || path === '/health') {
+        return json({ ok: true, service: 'altum-ytmusic-api' });
+      }
+
+      const yt = await getClient();
+
+      // 1. Search YT Music songs
+      if (path === '/api/search') {
+        const q = (url.searchParams.get('q') || '').trim();
+        const limit = Math.min(Number(url.searchParams.get('limit') || 20), 40);
+        if (!q) return json({ success: false, error: 'Missing q parameter' }, 400);
+
+        const res = await yt.music.search(q, { type: 'song' });
+        const shelf = res.songs || res.contents?.find((s: any) => s?.contents?.length);
+        const items = (shelf?.contents || [])
+          .slice(0, limit)
+          .map(mapSong)
+          .filter((s: any) => s.id);
+        return json({ success: true, results: items }, 200, 600);
+      }
+
+      // 2. Resolve direct playable audio stream URL
+      if (path === '/api/stream') {
+        const id = (url.searchParams.get('id') || '').trim();
+        if (!id) return json({ success: false, error: 'Missing id parameter' }, 400);
+
+        const info = await yt.music.getInfo(id);
+        const adaptive = info.streaming_data?.adaptive_formats || [];
+        const audioFormats = adaptive
+          .filter((f: any) => f.has_audio && !f.has_video)
+          .sort((a: any, b: any) => {
+            const aM4a = String(a.mime_type || '').includes('mp4') ? 1 : 0;
+            const bM4a = String(b.mime_type || '').includes('mp4') ? 1 : 0;
+            if (aM4a !== bM4a) return bM4a - aM4a;
+            return (b.bitrate || 0) - (a.bitrate || 0);
+          });
+
+        const best = audioFormats[0];
+        const streamUrl = best ? best.decipher(yt.session.player) : '';
+        if (!streamUrl) {
+          return json({ success: false, error: 'No playable audio stream found' }, 404);
+        }
+
+        return json({
+          success: true,
+          id,
+          url: streamUrl,
+          mimeType: best.mime_type || 'audio/mp4',
+          bitrate: best.bitrate || 0,
+          duration: info.basic_info?.duration || 0,
+          title: info.basic_info?.title || 'Unknown Title',
+          artist: info.basic_info?.author || 'Unknown Artist',
+          thumbnail: info.basic_info?.thumbnail?.slice(-1)?.[0]?.url || '',
+        });
+      }
+
+      // 3. Up Next / Radio suggestions
+      if (path === '/api/suggestions') {
+        const id = (url.searchParams.get('id') || '').trim();
+        const limit = Math.min(Number(url.searchParams.get('limit') || 20), 40);
+        if (!id) return json({ success: false, error: 'Missing id parameter' }, 400);
+
+        const upNext = await yt.music.getUpNext(id, true);
+        const raw = upNext?.contents || [];
+        const items = raw
+          .filter((item: any) => item?.video_id && item.video_id !== id)
+          .slice(0, limit)
+          .map(mapSong);
+
+        return json({ success: true, results: items }, 200, 600);
+      }
+
+      return json({ success: false, error: 'Not found' }, 404);
+    } catch (err: any) {
+      return json({ success: false, error: err?.message || 'Internal error' }, 500);
+    }
+  },
+};

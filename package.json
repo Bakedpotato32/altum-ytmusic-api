@@ -1,0 +1,14 @@
+{
+  "name": "altum-ytmusic-api",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "youtubei.js": "latest"
+  },
+  "devDependencies": {
+    "wrangler": "latest"
+  }
+}
