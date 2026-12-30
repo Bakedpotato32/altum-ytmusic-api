@@ -40,10 +40,15 @@ function json(data: unknown, status = 200, maxAge = 0): Response {
   return new Response(JSON.stringify(data), { status, headers });
 }
 
+function upgradeThumb(url: string): string {
+  if (!url) return '';
+  return url.replace(/=w\d+-h\d+/i, '=w544-h544');
+}
+
 function mapSong(item: any) {
   const id = item?.id || item?.video_id || '';
   const thumbs = item?.thumbnails || item?.thumbnail?.contents || [];
-  const bestThumb =
+  const rawThumb =
     Array.isArray(thumbs) && thumbs.length > 0
       ? thumbs[thumbs.length - 1]?.url || ''
       : '';
@@ -58,9 +63,64 @@ function mapSong(item: any) {
     artist,
     album: item?.album?.name || '',
     duration: item?.duration?.seconds ?? 0,
-    thumbnail: bestThumb,
+    thumbnail: upgradeThumb(rawThumb),
     source: 'ytmusic',
   };
+}
+
+async function resolveAudioUrl(yt: Innertube, id: string) {
+  const clients: Array<'IOS' | 'ANDROID' | 'TV' | 'WEB'> = ['IOS', 'ANDROID', 'TV', 'WEB'];
+  const debug: any[] = [];
+
+  for (const client of clients) {
+    try {
+      const info = await yt.getBasicInfo(id, { client });
+      const status = info.playability_status?.status || 'UNKNOWN';
+      const adaptive = info.streaming_data?.adaptive_formats || [];
+      const regular = info.streaming_data?.formats || [];
+      const all = [...adaptive, ...regular];
+
+      const audioFormats = all
+        .filter((f: any) => f.has_audio)
+        .sort((a: any, b: any) => {
+          const aAudioOnly = !a.has_video ? 1 : 0;
+          const bAudioOnly = !b.has_video ? 1 : 0;
+          if (aAudioOnly !== bAudioOnly) return bAudioOnly - aAudioOnly;
+          const aM4a = String(a.mime_type || '').includes('mp4') ? 1 : 0;
+          const bM4a = String(b.mime_type || '').includes('mp4') ? 1 : 0;
+          if (aM4a !== bM4a) return bM4a - aM4a;
+          return (b.bitrate || 0) - (a.bitrate || 0);
+        });
+
+      const best = audioFormats[0];
+      let streamUrl = '';
+      if (best) {
+        if (best.url) {
+          streamUrl = best.url;
+        } else if (typeof best.decipher === 'function') {
+          const deciphered = best.decipher(yt.session.player);
+          streamUrl = deciphered instanceof Promise ? await deciphered : deciphered;
+        }
+      }
+
+      debug.push({
+        client,
+        status,
+        reason: info.playability_status?.reason || '',
+        adaptiveCount: adaptive.length,
+        audioCount: audioFormats.length,
+        hasDirectUrl: Boolean(best?.url),
+      });
+
+      if (streamUrl) {
+        return { info, best, streamUrl, client, debug };
+      }
+    } catch (e: any) {
+      debug.push({ client, error: e?.message || String(e) });
+    }
+  }
+
+  return { info: null, best: null, streamUrl: '', client: '', debug };
 }
 
 export default {
@@ -74,12 +134,11 @@ export default {
 
     try {
       if (path === '/' || path === '/health') {
-        return json({ ok: true, service: 'altum-ytmusic-api' });
+        return json({ ok: true, service: 'altum-ytmusic-api2' });
       }
 
       const yt = await getClient();
 
-      // 1. Search YT Music songs
       if (path === '/api/search') {
         const q = (url.searchParams.get('q') || '').trim();
         const limit = Math.min(Number(url.searchParams.get('limit') || 20), 40);
@@ -94,42 +153,37 @@ export default {
         return json({ success: true, results: items }, 200, 600);
       }
 
-      // 2. Resolve direct playable audio stream URL
       if (path === '/api/stream') {
         const id = (url.searchParams.get('id') || '').trim();
         if (!id) return json({ success: false, error: 'Missing id parameter' }, 400);
 
-        const info = await yt.music.getInfo(id);
-        const adaptive = info.streaming_data?.adaptive_formats || [];
-        const audioFormats = adaptive
-          .filter((f: any) => f.has_audio && !f.has_video)
-          .sort((a: any, b: any) => {
-            const aM4a = String(a.mime_type || '').includes('mp4') ? 1 : 0;
-            const bM4a = String(b.mime_type || '').includes('mp4') ? 1 : 0;
-            if (aM4a !== bM4a) return bM4a - aM4a;
-            return (b.bitrate || 0) - (a.bitrate || 0);
-          });
-
-        const best = audioFormats[0];
-        const streamUrl = best ? best.decipher(yt.session.player) : '';
-        if (!streamUrl) {
-          return json({ success: false, error: 'No playable audio stream found' }, 404);
+        const resolved = await resolveAudioUrl(yt, id);
+        if (!resolved.streamUrl || !resolved.info || !resolved.best) {
+          return json(
+            {
+              success: false,
+              error: 'No playable audio stream found',
+              debug: resolved.debug,
+            },
+            404
+          );
         }
 
+        const rawThumb = resolved.info.basic_info?.thumbnail?.slice(-1)?.[0]?.url || '';
         return json({
           success: true,
           id,
-          url: streamUrl,
-          mimeType: best.mime_type || 'audio/mp4',
-          bitrate: best.bitrate || 0,
-          duration: info.basic_info?.duration || 0,
-          title: info.basic_info?.title || 'Unknown Title',
-          artist: info.basic_info?.author || 'Unknown Artist',
-          thumbnail: info.basic_info?.thumbnail?.slice(-1)?.[0]?.url || '',
+          client: resolved.client,
+          url: resolved.streamUrl,
+          mimeType: resolved.best.mime_type || 'audio/mp4',
+          bitrate: resolved.best.bitrate || 0,
+          duration: resolved.info.basic_info?.duration || 0,
+          title: resolved.info.basic_info?.title || 'Unknown Title',
+          artist: resolved.info.basic_info?.author || 'Unknown Artist',
+          thumbnail: upgradeThumb(rawThumb),
         });
       }
 
-      // 3. Up Next / Radio suggestions
       if (path === '/api/suggestions') {
         const id = (url.searchParams.get('id') || '').trim();
         const limit = Math.min(Number(url.searchParams.get('limit') || 20), 40);
